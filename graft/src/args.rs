@@ -305,9 +305,7 @@ GLOBAL OPTIONS:
     -he, --help-examples         Print help information with examples.
          --completions <shell>   Echo the shell script for the requisite shell to provide graft tab complete.
     -V,  --version               Print version information
-
-{}
-    ",
+{}",
     program_name,
     program_name,
     examples
