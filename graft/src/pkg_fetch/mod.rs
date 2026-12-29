@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::graft::{SemanticVersion, Source};
 
 mod network_version_provider;

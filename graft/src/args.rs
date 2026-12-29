@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::env;
 use std::path::Path;
 use std::path::PathBuf;

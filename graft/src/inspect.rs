@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::args::Command;
 use crate::build::get_graft_file_from_name;
 use crate::build::get_graft_file_path_from_name;

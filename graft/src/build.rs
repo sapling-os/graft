@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::args::Command;
 use crate::build;
 use crate::config::RuntimeConfig;

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use crate::graft::{Dependency, PackageVersion, SemanticVersion};
 use std::collections::{HashMap, HashSet};
 use std::fmt;

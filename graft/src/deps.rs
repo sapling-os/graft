@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::build::get_graft_file_from_name;
 use crate::config::RuntimeConfig;

@@ -16,3 +16,9 @@ FEATURES
 
 - [ ] replace all the &Path function args with AsRef<Path> so that one can &PathBuf instead of PathBuf::as\_path()
 
+
+## License
+
+Copyright (C) 2026 The Sapling OS contributors
+
+GPL-3.0-or-later, see [LICENSE](LICENSE).

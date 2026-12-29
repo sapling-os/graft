@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 use core::option::Option::None;
 use std::cmp::Ordering;
 use std::collections::HashMap;
