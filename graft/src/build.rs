@@ -125,7 +125,6 @@ pub fn handle_build_and_install_all_targets(
             &mut stats,
         )?;
 
-        // semantic_version already resolved above; remove the old call here.
         ui::step(format!("Building {target} {semantic_version}"));
         let (src_dir, output_dir) = construct_temp_env(config, &target)?;
 

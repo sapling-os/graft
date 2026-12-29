@@ -3,7 +3,7 @@ set -euo pipefail
 unset LD_LIBRARY_PATH LD_PRELOAD
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-GRAFT_FILES_DIR="$SCRIPT_DIR/graft_files"
+GRAFT_FILES_DIR="${GRAFT_RECIPES:-$SCRIPT_DIR/../../graft-recipes}"
 WORKSPACE_NAME="$(openssl rand -hex 7)"
 WORKSPACE_DIR="${TMPDIR:-/tmp}/graft-sandbox-$WORKSPACE_NAME"
 
@@ -89,7 +89,6 @@ mkdir -p "$ROOTFS_DIR"/root/.config/helix
 mkdir -p "$HOST_BIN_DIR" "$HOST_LIB_DIR" "$HOST_LIBEXEC_DIR"
 chmod 0755 "$ROOTFS_DIR" "$ROOTFS_DIR/root"
 
-# Seed .graft recipes
 if [ -d "$GRAFT_FILES_DIR" ]; then
     while IFS= read -r -d '' src; do
         rel="${src#"$GRAFT_FILES_DIR"/}"
@@ -133,7 +132,7 @@ cat << 'EOF' > "$ROOTFS_DIR/etc/locale.gen"
 en_US.UTF-8 UTF-8
 EOF
 
-# Priority: standard system dirs > /tools > /host/lib
+# system, then /tools, then /host
 cat << 'EOF' > "$ROOTFS_DIR/etc/ld.so.conf"
 include /etc/ld.so.conf.d/*.conf
 /usr/local/lib
@@ -175,7 +174,6 @@ theme = "base16_default"
 "i" = "extend_char_right"
 EOF
 
-# Terminfo
 TERM_NAME="${TERM:-xterm-256color}"
 TERM_SUBDIR="${TERM_NAME:0:1}"
 IFS=':' read -ra HOST_TERMINFO_PATHS <<< "${TERMINFO:-}:${TERMINFO_DIRS:-}:$HOME/.terminfo:/etc/terminfo:/lib/terminfo:/usr/share/terminfo:/usr/share/misc/terminfo"
@@ -317,7 +315,7 @@ done
 [ -n "$PRIMARY_INTERP" ] || { echo "Error: Could not detect host dynamic linker." >&2; exit 1; }
 REAL_PRIMARY_INTERP="$(realpath -m "$PRIMARY_INTERP")"
 
-# Support musl hosts where ldconfig is not used (system > /tools > /host)
+# musl has no ldconfig
 printf '/usr/local/lib\n/usr/lib\n/lib\n/tools/lib\n/host/lib\n' > "$ROOTFS_DIR/etc/ld-musl-$(uname -m).path"
 
 HOST_CC="$(command -v gcc || command -v cc || true)"
@@ -343,10 +341,9 @@ for gcc_base in /usr/libexec/gcc /usr/lib/gcc; do
     fi
 done
 
-# Bind host /usr/include to /host/include (keeps sandbox /usr/include 100% clean)
 bind_host_dir "/usr/include" "/host/include"
 
-# Header priority: standard /usr/local/include & /usr/include (native) > /tools/include > /host/include
+# native headers, then /tools, then /host
 HOST_C_INC="/tools/include:/host/include"
 [ -d "/usr/include/$GCC_TARGET" ] && HOST_C_INC="$HOST_C_INC:/host/include/$GCC_TARGET"
 
@@ -368,8 +365,7 @@ if [ -n "$HOST_CXX" ]; then
 fi
 HOST_CXX_INC="/tools/include${HOST_CXX_INC:+:$HOST_CXX_INC}:${HOST_C_INC#/tools/include:}"
 
-# Stage CRT startup files, dev libraries (including libgcc_s.so & libstdc++.so),
-# and path-rewritten GNU ld linker scripts into /host/lib
+# startup files, libraries and linker scripts with /host paths
 stage_host_dev_item() {
     local item="$1"
     local src_path
@@ -419,7 +415,7 @@ for item in "${DEV_ITEMS[@]}"; do
     stage_host_dev_item "$item"
 done
 
-# Isolate host Perl @INC modules under /host
+# perl
 PERL_INC_PATHS=""
 HOST_PERL5_LIB_DIRS=""
 if [ -e "$HOST_LIBEXEC_DIR/perl" ]; then
@@ -459,12 +455,11 @@ EOF
     chmod +x "$HOST_BIN_DIR/perl"
 fi
 
-# Search path priority: system > /tools > /host
+# system, then /tools, then /host
 SANDBOX_PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/tools/sbin:/tools/bin:/host/bin"
 HOST_COMPILER_PATH="${COMPILER_PATH_LIST:+$COMPILER_PATH_LIST:}/usr/local/bin:/usr/bin:/bin:/tools/bin:/host/bin"
 HOST_LIBRARY_PATH="/usr/local/lib:/usr/local/lib64:/usr/lib:/usr/lib64:/lib:/lib64:/tools/lib:/tools/lib64:/host/lib${HOST_PERL5_LIB_DIRS:+:$HOST_PERL5_LIB_DIRS}"
-# Self-contained wrappers for host compiler drivers (GCC_EXEC_PREFIX stays scoped here
-# so /tools/bin/gcc or /usr/bin/gcc use their own prefixes once installed)
+# only the host compilers may see this GCC_EXEC_PREFIX
 for drv in cc gcc g++ c++ cpp; do
     if [ -e "$HOST_LIBEXEC_DIR/$drv" ]; then
         cat << EOF > "$HOST_BIN_DIR/$drv"
@@ -480,7 +475,7 @@ EOF
     fi
 done
 
-# Isolate host Python stdlib under /host
+# python
 if [ -e "$HOST_LIBEXEC_DIR/python3" ]; then
     PY_STDLIB="$(python3 -c 'import sysconfig; print(sysconfig.get_path("stdlib"))' 2>/dev/null || true)"
     if [ -n "$PY_STDLIB" ] && [[ "$PY_STDLIB" == /usr/* ]] && [ -d "$PY_STDLIB" ]; then
@@ -531,13 +526,13 @@ EOF
 fi
 
 
-# Isolate git-core helpers under /host/libexec/git-core
+# git
 GIT_EXEC_PATH="$(git --exec-path 2>/dev/null || true)"
 if [ -n "$GIT_EXEC_PATH" ] && [ -d "$GIT_EXEC_PATH" ]; then
     bind_host_dir "$GIT_EXEC_PATH" "/host/libexec/git-core"
 fi
 
-# Standard root symlinks (writable in rootfs so package installs cleanly replace them)
+# packages may replace these
 ln -sf "/host/bin/sh"      "$ROOTFS_DIR/bin/sh"
 ln -sf "/host/bin/bash"    "$ROOTFS_DIR/bin/bash"
 ln -sf "/host/bin/sh"      "$ROOTFS_DIR/usr/bin/sh"

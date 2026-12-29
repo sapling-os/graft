@@ -355,10 +355,6 @@ pub fn merge_dependencies(deps: Vec<Dependency>) -> Result<Vec<Dependency>, Stri
     Ok(merged)
 }
 
-// ---------------------------------------------------------------------------
-// Public Entry Points
-// ---------------------------------------------------------------------------
-
 impl GraftFile {
     pub fn parse(input: impl AsRef<str>) -> Result<Self, ParseError> {
         parse_graft(input.as_ref())
@@ -388,7 +384,6 @@ pub fn parse_graft(input: &str) -> Result<GraftFile, ParseError> {
 
     let mut current_section: Option<Section> = None;
 
-    // @metadata accumulators
     let mut has_metadata = false;
     let mut name: Option<String> = None;
     let mut description: Option<String> = None;
@@ -397,16 +392,13 @@ pub fn parse_graft(input: &str) -> Result<GraftFile, ParseError> {
     let mut version_builder = VersionSpecBuilder::default();
     let mut has_version_line = false;
 
-    // @deps / @makedeps / @bootstrapdeps accumulators (preserve insertion order)
     let mut deps_map: Vec<(String, VersionSpecBuilder)> = Vec::new();
     let mut make_deps_map: Vec<(String, VersionSpecBuilder)> = Vec::new();
     let mut bootstrap_map: Vec<(Dependency, String, VersionSpecBuilder)> = Vec::new();
 
-    // @source accumulators
     let mut sources: Vec<Source> = Vec::new();
     let mut current_source: Option<SourceBuilder> = None;
 
-    // command accumulators
     let mut prep_cmds: Vec<String> = Vec::new();
     let mut build_cmds: Vec<String> = Vec::new();
     let mut install_cmds: Vec<String> = Vec::new();
@@ -602,12 +594,7 @@ pub fn parse_graft(input: &str) -> Result<GraftFile, ParseError> {
     })
 }
 
-// ---------------------------------------------------------------------------
-// Internal Helpers
-// ---------------------------------------------------------------------------
-
-/// Strips unquoted `;` inline comments while preserving apostrophes (e.g. `it's`),
-/// double-quoted strings (`"a;b"`), and escaped semicolons (`\;`).
+/// Strips `;` comments, but not in double quotes or after a backslash.
 fn strip_comment(line: &str) -> &str {
     let mut in_double_quotes = false;
     let mut escaped = false;
@@ -633,10 +620,6 @@ fn split_kv(line: &str, line_num: usize) -> Result<(&str, &str), ParseError> {
     })?;
     Ok((k.trim(), v.trim()))
 }
-
-// ---------------------------------------------------------------------------
-// Dependency & Version Parsing
-// ---------------------------------------------------------------------------
 
 fn add_dependency_line(
     list: &mut Vec<(String, VersionSpecBuilder)>,
@@ -733,7 +716,6 @@ pub(crate) fn parse_single_dependency(
     })
 }
 
-/// Splits `<package_name> [version_constraint]` into `(name, Some(constraint))` or `(name, None)`.
 fn split_dep_spec(spec: &str, line_num: usize) -> Result<(&str, Option<&str>), ParseError> {
     let spec = spec.trim();
     if spec.is_empty() {
@@ -743,7 +725,6 @@ fn split_dep_spec(spec: &str, line_num: usize) -> Result<(&str, Option<&str>), P
         ));
     }
 
-    // Look for the first version comparison operator (`>=`, `<=`, `!=`, `==`, `>`, `<`, `=`).
     if let Some(op_idx) = find_first_operator(spec) {
         let name = spec[..op_idx].trim();
         let constraint = spec[op_idx..].trim();
@@ -756,7 +737,7 @@ fn split_dep_spec(spec: &str, line_num: usize) -> Result<(&str, Option<&str>), P
         return Ok((name, Some(constraint)));
     }
 
-    // Check for bare exact version after whitespace (e.g., `foo 1.2.3`).
+    // `foo 1.2.3`
     if let Some((prefix, last_tok)) = spec.rsplit_once(char::is_whitespace) {
         let prefix = prefix.trim();
         if !prefix.is_empty() && parse_semver(last_tok).is_ok() {
@@ -821,7 +802,6 @@ impl VersionSpecBuilder {
     }
 
     fn add_single_spec(&mut self, mut s: &str, allow_auto: bool) -> Result<(), String> {
-        // Check for leading `auto` keyword
         if let Some(rest) = strip_keyword(s, "auto") {
             if !allow_auto {
                 return Err("`auto` version qualifier is only allowed in `@metadata`".to_string());
@@ -993,10 +973,6 @@ fn parse_semver(s: &str) -> Result<SemanticVersion, String> {
     Ok(SemanticVersion::new(components))
 }
 
-// ---------------------------------------------------------------------------
-// Source & Checksum Parsing
-// ---------------------------------------------------------------------------
-
 struct SourceBuilder {
     start_line: usize,
     index_url: Option<SourceUri>,
@@ -1145,7 +1121,7 @@ impl SourceBuilder {
                 })
             }
             (Some((raw, hash_line)), algo_opt) => {
-                // Support both `hash: <hex>` and `hash: <algo>:<hex>`
+                // `<hex>` or `<algo>:<hex>`
                 let (inline_algo, hex_val) = if let Some((prefix, rest)) = raw.split_once(':') {
                     let parsed = parse_hash_algorithm(prefix.trim(), hash_line)?;
                     (Some(parsed), rest.trim())
