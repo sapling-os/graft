@@ -419,22 +419,30 @@ pub fn parse_graft(input: &str) -> Result<GraftFile, ParseError> {
 
     for (idx, raw_line) in input.lines().enumerate() {
         let line_num = idx + 1;
-        let stripped = strip_comment(raw_line).trim();
-        let in_command_section = matches!(
-            current_section,
-            Some(Section::Prepare | Section::Build | Section::Install)
-        );
-        let line = if in_command_section {
-            raw_line.trim()
-        } else {
-            stripped
+        let cmds = match current_section {
+            Some(Section::Prepare) => Some(&mut prep_cmds),
+            Some(Section::Build) => Some(&mut build_cmds),
+            Some(Section::Install) => Some(&mut install_cmds),
+            _ => None,
         };
+
+        // scripts are kept as written, only an `@` in the first column ends one
+        if let Some(cmds) = cmds {
+            if !raw_line.starts_with('@') {
+                if !cmds.is_empty() || !raw_line.trim().is_empty() {
+                    cmds.push(raw_line.to_string());
+                }
+                continue;
+            }
+        }
+
+        let line = strip_comment(raw_line).trim();
 
         if line.is_empty() {
             continue;
         }
 
-        if let Some(tag) = stripped.strip_prefix('@') {
+        if let Some(tag) = line.strip_prefix('@') {
             if let Some(src_builder) = current_source.take() {
                 sources.push(src_builder.build()?);
             }
@@ -468,10 +476,6 @@ pub fn parse_graft(input: &str) -> Result<GraftFile, ParseError> {
                     ));
                 }
             });
-            continue;
-        }
-
-        if in_command_section && stripped.is_empty() && !matches!(line, ";;" | ";&" | ";;&") {
             continue;
         }
 
@@ -555,9 +559,15 @@ pub fn parse_graft(input: &str) -> Result<GraftFile, ParseError> {
                 let (key, val) = split_kv(line, line_num)?;
                 src.apply_field(key, val, line_num)?;
             }
-            Section::Prepare => prep_cmds.push(line.to_string()),
-            Section::Build => build_cmds.push(line.to_string()),
-            Section::Install => install_cmds.push(line.to_string()),
+            Section::Prepare | Section::Build | Section::Install => {
+                unreachable!("script lines are handled above")
+            }
+        }
+    }
+
+    for cmds in [&mut prep_cmds, &mut build_cmds, &mut install_cmds] {
+        while cmds.last().is_some_and(|line| line.trim().is_empty()) {
+            cmds.pop();
         }
     }
 
@@ -1576,12 +1586,12 @@ install -Dm755 app "$GRAFT_DEST/usr/bin/app"
             graft.prep_cmds,
             vec![
                 "if [ -x /bin/sh ]; then",
-                "echo yes",
+                "  echo yes",
                 "fi",
                 "case $(uname -m) in",
-                "x86_64)",
-                "echo 64",
-                ";;",
+                "  x86_64)",
+                "    echo 64",
+                "    ;;",
                 "esac",
                 "echo 'a;b'",
             ]
@@ -1856,5 +1866,28 @@ licence: Apache-2.0
         let graft = parse("/bin/kaem --strict --file").unwrap();
         assert_eq!(graft.metadata.runner.as_deref(), Some("/bin/kaem --strict --file"));
         assert!(parse("kaem").is_err());
+    }
+
+    #[test]
+    fn keeps_script_lines_as_written() {
+        let input = "@metadata\nname: a\nversion: 1\n\
+                     @build\n\ncc \\\n    -D X\ncat > Makefile <<'E'\nall:\n\t@echo hi\n\n; text\nE\n\n\
+                     @install\n\n";
+        let graft = GraftFile::parse(input).unwrap();
+
+        assert_eq!(
+            graft.build_cmds,
+            vec![
+                "cc \\",
+                "    -D X",
+                "cat > Makefile <<'E'",
+                "all:",
+                "\t@echo hi",
+                "",
+                "; text",
+                "E",
+            ]
+        );
+        assert!(graft.install_cmds.is_empty());
     }
 }
