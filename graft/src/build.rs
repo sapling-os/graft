@@ -333,10 +333,22 @@ pub fn get_graft_file_path_from_name(
     config: &RuntimeConfig,
     pkg: &String,
 ) -> Result<PathBuf, String> {
-    let grafts_path = config.root.join(config.graft_directory.clone());
-    let target = format!("{}.{}", pkg, FILE_EXTENSION);
-    resolve_graft_path(grafts_path.as_path(), pkg)
-        .map_err(|_| format!("Couldn't find graft file for pkg '{}'", pkg))
+    let grafts_path = config.root.join(&config.graft_directory);
+    // a mistyped --graft-directory must not quietly use the fallback
+    if !grafts_path.is_dir() {
+        return Err(format!(
+            "Graft directory '{}' is not a directory",
+            grafts_path.display()
+        ));
+    }
+
+    let mut result = resolve_graft_path(&grafts_path, pkg);
+    if let (Err(e), Some(fallback)) = (&result, &config.fallback_graft_directory) {
+        if e.kind() == io::ErrorKind::NotFound {
+            result = resolve_graft_path(&config.root.join(fallback), pkg);
+        }
+    }
+    result.map_err(|_| format!("Couldn't find graft file for pkg '{}'", pkg))
 }
 
 pub fn get_graft_file_from_name(config: &RuntimeConfig, pkg: &String) -> Result<GraftFile, String> {
@@ -860,6 +872,54 @@ mod tests {
             install_cmds: vec!["make install".to_string()],
             dir: PathBuf::new(),
         }
+    }
+
+    #[test]
+    fn graft_directory_override_falls_back_to_configured_directory() {
+        let base = std::env::temp_dir().join(format!("graft-fallback-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let recipes = base.join("recipes");
+        let toolchain = recipes.join("bootstrap/toolchain");
+        let userland = recipes.join("bootstrap/userland");
+        let custom = base.join("custom");
+        for dir in [&toolchain, &userland, &custom] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(toolchain.join("gcc.graft"), "").unwrap();
+        fs::write(userland.join("make.graft"), "").unwrap();
+        fs::write(custom.join("gcc.graft"), "").unwrap();
+        let config_path = base.join("graft.toml");
+        fs::write(
+            &config_path,
+            format!("[paths]\ngraft_directory = \"{}\"\n", recipes.display()),
+        )
+        .unwrap();
+
+        let find = |dir: Option<&Path>, pkg: &str| {
+            let cli = crate::args::Config {
+                force: false,
+                no_deps: false,
+                update: false,
+                command: Command::Avail(None),
+                root: None,
+                graft_directory: dir.map(Path::to_path_buf),
+                verbose: false,
+                quiet: false,
+                env_passthrough: Vec::new(),
+            };
+            let config = crate::config::load_from(&config_path, cli).unwrap();
+            get_graft_file_path_from_name(&config, &pkg.to_string())
+        };
+
+        assert_eq!(find(None, "make").unwrap(), userland.join("make.graft"));
+        // a prerequisite outside the override is still found
+        assert_eq!(find(Some(&toolchain), "make").unwrap(), userland.join("make.graft"));
+        // the override wins when both have the recipe
+        assert_eq!(find(Some(&custom), "gcc").unwrap(), custom.join("gcc.graft"));
+        assert!(find(Some(&toolchain), "missing").is_err());
+        assert!(find(Some(&base.join("typo")), "make").is_err());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

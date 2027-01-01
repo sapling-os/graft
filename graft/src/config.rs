@@ -22,6 +22,8 @@ pub struct RuntimeConfig {
     pub command: Command,
     pub root: PathBuf,
     pub graft_directory: PathBuf,
+    /// The configured directory, searched second when --graft-directory overrides it.
+    pub fallback_graft_directory: Option<PathBuf>,
     pub db_directory: PathBuf,
     pub pkg_cache_directory: PathBuf,
     pub lockfile_path: PathBuf,
@@ -92,6 +94,14 @@ pub fn load_from(path: &Path, cli: args::Config) -> Result<RuntimeConfig, String
     };
 
 
+    let configured_graft_directory = file_cfg
+        .graft_directory
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_GRAFT_FILE_DIR));
+    let (graft_directory, fallback_graft_directory) = match cli.graft_directory {
+        Some(dir) => (dir, Some(configured_graft_directory)),
+        None => (configured_graft_directory, None),
+    };
+
     let env_passthrough = merge_env_passthrough(file_cfg.env_passthrough, cli.env_passthrough)?;
 
     Ok(RuntimeConfig {
@@ -102,10 +112,8 @@ pub fn load_from(path: &Path, cli: args::Config) -> Result<RuntimeConfig, String
         command: cli.command,
         verbose: cli.verbose,
         root,
-        graft_directory: cli
-            .graft_directory
-            .or(file_cfg.graft_directory)
-            .unwrap_or_else(|| PathBuf::from(DEFAULT_GRAFT_FILE_DIR)),
+        graft_directory,
+        fallback_graft_directory,
         db_directory: file_cfg
             .db_directory
             .unwrap_or_else(|| PathBuf::from(DEFAULT_DB_DIR)),

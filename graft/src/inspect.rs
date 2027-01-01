@@ -129,18 +129,50 @@ fn print_deps(
     Ok(())
 }
 
+/// Names of all files under `dir` with extension `ext`, sorted and without duplicates.
 pub fn get_file_stems(dir: &Path, ext: &str) -> io::Result<Vec<String>> {
-    let ext = ext.trim_start_matches('.');
     let mut stems = Vec::new();
+    collect_file_stems(dir, ext.trim_start_matches('.'), &mut stems)?;
+    stems.sort();
+    stems.dedup();
+    Ok(stems)
+}
 
+fn collect_file_stems(dir: &Path, ext: &str, stems: &mut Vec<String>) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some(ext) {
+        if path.is_dir() {
+            match collect_file_stems(&path, ext, stems) {
+                // tab completion runs without root
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {}
+                result => result?,
+            }
+        } else if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some(ext) {
             if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
                 stems.push(stem.to_owned());
             }
         }
     }
 
-    Ok(stems)
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_stems_include_subfolders_once() {
+        let base = std::env::temp_dir().join(format!("graft-stems-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("a/b")).unwrap();
+        fs::create_dir_all(base.join("c")).unwrap();
+        for file in ["top.graft", "a/mid.graft", "a/b/deep.graft", "c/mid.graft", "a/build.sh"] {
+            fs::write(base.join(file), "").unwrap();
+        }
+
+        assert_eq!(get_file_stems(&base, ".graft").unwrap(), ["deep", "mid", "top"]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

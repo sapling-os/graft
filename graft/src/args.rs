@@ -229,7 +229,7 @@ pub fn parse() -> Result<Config, String> {
 fn require_targets(targets: &[String], cmd: &str) -> Result<(), String> {
     if targets.is_empty() {
         Err(format!(
-            "'graft {}' requires at least one package name or .graft path",
+            "'graft {}' requires at least one package name",
             cmd
         ))
     } else {
@@ -256,11 +256,11 @@ pub fn print_help(program_name: String, examples: bool) {
             concat!(
                 "EXAMPLES:\n",
                 "    {0} build neovim\n",
-                "    {0} b ./custom/custom_package.graft\n",
+                "    {0} b -gd /path/to/custom custom_package\n",
                 "    {0} build --no-deps ffmpeg\n\n",
                 "    {0} install git tmux curl\n",
                 "    {0} i -f mesa\n",
-                "    {0} install -sd /var/cache/graft --no-deps htop\n\n",
+                "    {0} install -gd /var/cache/graft --no-deps htop\n\n",
                 "    {0} remove neovim tmux\n",
                 "    {0} r --force openssl\n\n",
                 "    {0} query\n",
@@ -298,7 +298,7 @@ QUERY OPTIONS:
 GLOBAL OPTIONS:
     -r,  --root <DIR>            Operate on an alternate root (default: /)
     -f,  --force                 Overwrite conflicting files, ignore reverse deps, and allow installation without bubblewrap
-    -gd, --graft-directory       Look for graft files in set directory. Defaults to location in /etc/graft.toml
+    -gd, --graft-directory       Look for graft files in set directory first, then in the location from /etc/graft.toml
     -q,  --quiet                 Suppress build command stdout and stderr
          --no-deps               Skip dependency resolution
          --env-passthrough <VAR> Pass host env var VAR into package builds (repeatable)
