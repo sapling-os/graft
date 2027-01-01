@@ -845,7 +845,10 @@ fn download_url_to_file(
         .arg("=http,https")
         .arg("--connect-timeout")
         .arg("30")
-        .arg("--max-time")
+        // large files take a while, so only give up when nothing arrives
+        .arg("--speed-limit")
+        .arg("1")
+        .arg("--speed-time")
         .arg(options.timeout_secs.to_string())
         .arg("-o")
         .arg(path)
@@ -1777,3 +1780,55 @@ fn verify_detached_signature(
     ctx.verify_detached(sig_path, data_path)
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+
+    /// Serves one 5 byte file with a pause after every byte.
+    fn download_from_slow_server(name: &str, pause: Duration) -> (Result<(), String>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/file", listener.local_addr().unwrap());
+
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 4096]);
+            let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\n");
+            for byte in b"graft" {
+                if stream.write_all(&[*byte]).is_err() {
+                    break;
+                }
+                thread::sleep(pause);
+            }
+        });
+
+        let path = std::env::temp_dir().join(format!("graft-{name}-{}", std::process::id()));
+        let options = FetchOptions {
+            timeout_secs: 2,
+            ..FetchOptions::default()
+        };
+        let mut progress = ui::Progress::new(name, None);
+        let result = download_url_to_file(&url, &path, &options, &mut progress);
+        let content = fs::read(&path).unwrap_or_default();
+        let _ = fs::remove_file(&path);
+
+        (result, content)
+    }
+
+    #[test]
+    fn slow_download_can_outlast_the_timeout() {
+        let (result, content) =
+            download_from_slow_server("slow-download", Duration::from_millis(700));
+        assert_eq!(result, Ok(()));
+        assert_eq!(content, b"graft");
+    }
+
+    #[test]
+    fn stalled_download_fails() {
+        let started = std::time::Instant::now();
+        let (result, _) = download_from_slow_server("stalled-download", Duration::from_secs(30));
+        assert!(result.is_err());
+        assert!(started.elapsed() < Duration::from_secs(15));
+    }
+}
