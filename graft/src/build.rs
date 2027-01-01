@@ -46,6 +46,7 @@ pub fn handle_build_and_install_all_targets(
 
     let mut version_provider = crate::pkg_fetch::NetworkVersionProvider::default();
     let mut db = crate::db::Database::open(config.root.as_path(), config.db_directory.as_path());
+    let fetch_options = fetch_options(config);
     let overall_start = Instant::now();
     let mut stats = BuildStats::default();
 
@@ -132,9 +133,8 @@ pub fn handle_build_and_install_all_targets(
         let _sources = fetch_sources(
             &target_graft_file,
             &semantic_version,
-            config.root.as_path(),
             src_dir.as_path(),
-            &FetchOptions::default(),
+            &fetch_options,
             lock,
             config.update,
             config.force,
@@ -222,6 +222,7 @@ fn build_and_install_dependencies(
     action: &str,
     stats: &mut BuildStats,
 ) -> Result<(), String> {
+    let fetch_options = fetch_options(config);
     let stage_count = build_layers.len();
 
     for (i, build_stage) in build_layers.iter().enumerate() {
@@ -258,9 +259,8 @@ fn build_and_install_dependencies(
                     fetch_sources(
                         &dep_graft_file,
                         semantic_version,
-                        config.root.as_path(),
                         src_dir.as_path(),
-                        &FetchOptions::default(),
+                        &fetch_options,
                         lock,
                         config.update,
                         config.force,
@@ -341,15 +341,21 @@ pub fn get_graft_file_path_from_name(
 
 pub fn get_graft_file_from_name(config: &RuntimeConfig, pkg: &String) -> Result<GraftFile, String> {
     let build_file_path: PathBuf = get_graft_file_path_from_name(config, pkg)?;
-    let graft_file_text = std::fs::read_to_string(build_file_path)
+    let graft_file_text = std::fs::read_to_string(&build_file_path)
         .map_err(|_| format!("Couldn't read graft file for pkg '{}'", pkg))?;
 
-    Ok(crate::graft::parse_graft(&graft_file_text).map_err(|e| {
+    let mut graft_file = crate::graft::parse_graft(&graft_file_text).map_err(|e| {
         format!(
             "Failed to parse graft file for pkg '{}' with error:\n{}",
             pkg, e
         )
-    })?)
+    })?;
+    graft_file.dir = build_file_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_default();
+
+    Ok(graft_file)
 }
 
 pub fn resolve_graft_path(grafts_path: &Path, pkg: &String) -> io::Result<PathBuf> {
@@ -424,11 +430,29 @@ fn prompt_selection(mut options: Vec<PathBuf>) -> io::Result<PathBuf> {
     }
 }
 
+fn fetch_options(config: &RuntimeConfig) -> FetchOptions {
+    FetchOptions {
+        cache_dir: Some(config.pkg_cache_directory.clone()),
+        ..FetchOptions::default()
+    }
+}
+
 fn construct_temp_env(
     config: &RuntimeConfig,
     pkg_name: &String,
 ) -> Result<(PathBuf, PathBuf), String> {
     let package_dir = config.root.join("tmp").join(pkg_name);
+
+    match fs::remove_dir_all(&package_dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(format!(
+                "Failed to clear '{}': {e}",
+                package_dir.display()
+            ));
+        }
+    }
 
     let src_dir = package_dir.join("src");
     let dest_dir = package_dir.join("dest");
@@ -481,6 +505,8 @@ pub fn build_graft_pkg(
         .ok_or_else(|| format!("source directory '{}' has no parent", src_dir.display()))?
         .to_path_buf();
 
+    let build_root = fs::canonicalize(&config.root)
+        .map_err(|e| format!("failed to canonicalize '{}': {}", config.root.display(), e))?;
     let script = command_script(&pkgfile, config.verbose);
     let pkg_name = &pkgfile.metadata.name;
 
@@ -489,14 +515,16 @@ pub fn build_graft_pkg(
     if bubblewrap_available() {
         run_with_bubblewrap(
             pkg_name,
+            &build_root,
             &package_dir,
             &script,
+            pkgfile.metadata.runner.as_deref(),
             version_vars,
             &config.env_passthrough,
             config.verbose,
             config.quiet,
         )?;
-    } else if config.force {
+    } else if config.force && build_root == Path::new("/") && pkgfile.metadata.runner.is_none() {
         ui::warn(format!(
             "bubblewrap ('bwrap') was not found; running build commands for '{}' without a sandbox because --force is set. Absolute paths such as /dest target the host filesystem.",
             pkg_name
@@ -511,6 +539,11 @@ pub fn build_graft_pkg(
             config.verbose,
             config.quiet,
         )?;
+    } else if build_root != Path::new("/") || pkgfile.metadata.runner.is_some() {
+        return Err(format!(
+            "bubblewrap ('bwrap') was not found; '{}' needs it because it uses `--root` or a `runner`.",
+            pkg_name
+        ));
     } else {
         return Err(format!(
             "bubblewrap ('bwrap') was not found; refusing to run unsandboxed build commands for '{}'. Re-run with --force to override.",
@@ -522,10 +555,13 @@ pub fn build_graft_pkg(
 }
 
 fn command_script(pkgfile: &GraftFile, verbose: bool) -> String {
-    let mut script = String::from("set -e\n");
+    let mut script = String::new();
 
-    if verbose {
-        script.push_str("set -x\n");
+    if pkgfile.metadata.runner.is_none() {
+        script.push_str("set -e\n");
+        if verbose {
+            script.push_str("set -x\n");
+        }
     }
 
     for commands in [
@@ -594,8 +630,10 @@ fn is_reserved_build_env(name: &str) -> bool {
 
 fn run_with_bubblewrap(
     pkg_name: &str,
+    build_root: &Path,
     package_dir: &Path,
     script: &str,
+    runner: Option<&str>,
     version_vars: &[(String, String)],
     env_passthrough: &[String],
     verbose: bool,
@@ -619,9 +657,14 @@ fn run_with_bubblewrap(
         .arg("/");
 
     for path in [
-        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/host", "/nix", "/opt", "/tools",
+        "/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt", "/tools", "/bootstrap",
     ] {
-        add_ro_bind_if_exists(&mut command, path);
+        add_system_path(&mut command, build_root, path)?;
+    }
+    if build_root == Path::new("/") {
+        for path in ["/host", "/nix"] {
+            add_system_path(&mut command, build_root, path)?;
+        }
     }
 
     command
@@ -644,10 +687,21 @@ fn run_with_bubblewrap(
 
     command
         .arg("--chdir")
-        .arg("/src")
-        .arg("/bin/sh")
-        .arg("-c")
-        .arg(script)
+        .arg("/src");
+
+    match runner {
+        Some(runner) => {
+            let path = package_dir.join("build.script");
+            fs::write(&path, script)
+                .map_err(|e| format!("failed to write '{}': {}", path.display(), e))?;
+            command.args(runner.split_whitespace()).arg("/build.script");
+        }
+        None => {
+            command.arg("/bin/sh").arg("-c").arg(script);
+        }
+    }
+
+    command
         .stdout(if verbose {
             Stdio::inherit()
         } else {
@@ -745,13 +799,28 @@ fn run_process_with_spinner(command: &mut ProcessCommand, label: &str) -> io::Re
     })
 }
 
-fn add_ro_bind_if_exists(command: &mut ProcessCommand, dest: &str) {
-    let path = Path::new(dest);
+fn add_system_path(
+    command: &mut ProcessCommand,
+    build_root: &Path,
+    dest: &str,
+) -> Result<(), String> {
+    let path = build_root.join(dest.trim_start_matches('/'));
 
-    if path.exists() {
-        let source = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        command.arg("--ro-bind").arg(source).arg(dest);
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("couldn't inspect '{}': {}", path.display(), e)),
+    };
+
+    if meta.is_symlink() {
+        let target = fs::read_link(&path)
+            .map_err(|e| format!("couldn't read link '{}': {}", path.display(), e))?;
+        command.arg("--symlink").arg(target).arg(dest);
+    } else {
+        command.arg("--ro-bind").arg(path).arg(dest);
     }
+
+    Ok(())
 }
 
 fn version_env(version: &SemanticVersion, prefix: &str) -> Vec<(String, String)> {
@@ -780,6 +849,7 @@ mod tests {
                 website: None,
                 license: None,
                 version: PackageVersion::Any,
+                runner: None,
             },
             deps: Vec::new(),
             make_deps: Vec::new(),
@@ -788,6 +858,7 @@ mod tests {
             prep_cmds: vec!["echo prepare".to_string()],
             build_cmds: vec!["make".to_string()],
             install_cmds: vec!["make install".to_string()],
+            dir: PathBuf::new(),
         }
     }
 
@@ -854,5 +925,43 @@ mod tests {
         );
         assert!(contains(&env, "PATH", SANDBOX_PATH));
         assert!(contains(&env, "HOME", "/tmp"));
+    }
+
+    #[test]
+    fn runner_script_has_no_shell_setup() {
+        let mut graft = test_graft("foo");
+        graft.metadata.runner = Some("/bootstrap/stage0/bin/kaem --file".to_string());
+
+        assert_eq!(
+            command_script(&graft, true),
+            "echo prepare\nmake\nmake install\n"
+        );
+    }
+
+    #[test]
+    fn system_paths_stay_inside_build_root() {
+        let root = std::env::temp_dir().join(format!("graft-build-root-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("usr/bin")).unwrap();
+        std::os::unix::fs::symlink("/usr/bin", root.join("bin")).unwrap();
+
+        let mut command = ProcessCommand::new("bwrap");
+        for path in ["/usr", "/bin", "/etc"] {
+            add_system_path(&mut command, &root, path).unwrap();
+        }
+
+        let usr = root.join("usr");
+        let args: Vec<&OsStr> = command.get_args().collect();
+        let expected: Vec<&OsStr> = vec![
+            "--ro-bind".as_ref(),
+            usr.as_os_str(),
+            "/usr".as_ref(),
+            "--symlink".as_ref(),
+            "/usr/bin".as_ref(),
+            "/bin".as_ref(),
+        ];
+        assert_eq!(args, expected);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

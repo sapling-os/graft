@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Display;
 use std::hash::{Hash, Hasher};
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 #[derive(Debug, Clone)]
@@ -17,6 +18,7 @@ pub struct GraftFile {
     pub prep_cmds: Vec<String>,
     pub build_cmds: Vec<String>,
     pub install_cmds: Vec<String>,
+    pub dir: PathBuf, // folder the .graft file is in, for local sources
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +28,7 @@ pub struct PackageMetadata {
     pub website: Option<String>,
     pub license: Option<String>, // parser accepts both `license` and `licence`
     pub version: PackageVersion,
+    pub runner: Option<String>, // runs the build script instead of /bin/sh
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -37,7 +40,16 @@ pub struct Source {
     pub gpg: Option<String>,          // GPG key fingerprint or key URL
     pub hash: Option<Checksum>, // None when source_url is git+ (pinned by commit hash in lockfile)
     pub hash_url: Option<String>,
-    pub hash_match: Option<String>
+    pub hash_match: Option<String>,
+    pub unpack: Option<Unpack>,
+    pub dest: String, // folder in src/
+    pub strip: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Unpack {
+    Extract,
+    Patch,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -390,6 +402,7 @@ pub fn parse_graft(input: &str) -> Result<GraftFile, ParseError> {
     let mut description: Option<String> = None;
     let mut website: Option<String> = None;
     let mut license: Option<String> = None;
+    let mut runner: Option<String> = None;
     let mut version_builder = VersionSpecBuilder::default();
     let mut has_version_line = false;
 
@@ -500,6 +513,18 @@ pub fn parse_graft(input: &str) -> Result<GraftFile, ParseError> {
                         }
                         license = Some(val.to_string());
                     }
+                    "runner" => {
+                        if runner.is_some() {
+                            return Err(ParseError::at_line(line_num, "duplicate `runner` field"));
+                        }
+                        if !val.starts_with('/') {
+                            return Err(ParseError::at_line(
+                                line_num,
+                                "`runner` must be an absolute path inside the sandbox",
+                            ));
+                        }
+                        runner = Some(val.to_string());
+                    }
                     "version" => {
                         has_version_line = true;
                         version_builder
@@ -584,6 +609,7 @@ pub fn parse_graft(input: &str) -> Result<GraftFile, ParseError> {
             website,
             license,
             version: pkg_version,
+            runner,
         },
         deps,
         make_deps,
@@ -592,6 +618,7 @@ pub fn parse_graft(input: &str) -> Result<GraftFile, ParseError> {
         prep_cmds,
         build_cmds,
         install_cmds,
+        dir: PathBuf::new(),
     })
 }
 
@@ -985,6 +1012,9 @@ struct SourceBuilder {
     hash_algorithm: Option<(HashAlgorithm, usize)>,
     hash_url: Option<String>,
     hash_match: Option<String>,
+    unpack: Option<Unpack>,
+    dest: Option<String>,
+    strip: Option<usize>,
 }
 
 impl SourceBuilder {
@@ -999,7 +1029,10 @@ impl SourceBuilder {
             raw_hash: None,
             hash_algorithm: None,
             hash_url: None,
-            hash_match: None
+            hash_match: None,
+            unpack: None,
+            dest: None,
+            strip: None,
         }
     }
 
@@ -1090,6 +1123,37 @@ impl SourceBuilder {
                 }
                 self.hash_match = Some(val.to_string());
             }
+            "unpack" => {
+                self.unpack = Some(match val {
+                    "extract" => Unpack::Extract,
+                    "patch" => Unpack::Patch,
+                    _ => {
+                        return Err(ParseError::at_line(
+                            line_num,
+                            format!("`unpack` must be `extract` or `patch`, got `{}`", val),
+                        ));
+                    }
+                });
+            }
+            "dest" => {
+                let ok = !val.is_empty()
+                    && Path::new(val)
+                        .components()
+                        .all(|c| matches!(c, Component::Normal(_)));
+                if !ok {
+                    return Err(ParseError::at_line(
+                        line_num,
+                        "`dest` must be a relative path without `..`",
+                    ));
+                }
+                self.dest = Some(val.to_string());
+            }
+            "strip" => {
+                let n = val.parse().map_err(|_| {
+                    ParseError::at_line(line_num, format!("invalid `strip` value `{}`", val))
+                })?;
+                self.strip = Some(n);
+            }
             _ => {
                 return Err(ParseError::at_line(
                     line_num,
@@ -1165,6 +1229,19 @@ impl SourceBuilder {
             ));
         }
 
+        if self.unpack.is_none() && (self.dest.is_some() || self.strip.is_some()) {
+            return Err(ParseError::at_line(
+                self.start_line,
+                "`dest`/`strip` require `unpack`",
+            ));
+        }
+        if self.unpack.is_some() && source_url.scheme == SourceScheme::Git {
+            return Err(ParseError::at_line(
+                self.start_line,
+                "`unpack` does not work on git sources",
+            ));
+        }
+
         Ok(Source {
             index_url: self.index_url,
             index_match: self.index_match,
@@ -1173,7 +1250,10 @@ impl SourceBuilder {
             gpg: self.gpg,
             hash,
             hash_url: self.hash_url,
-            hash_match: self.hash_match
+            hash_match: self.hash_match,
+            unpack: self.unpack,
+            dest: self.dest.unwrap_or_default(),
+            strip: self.strip.unwrap_or(0),
         })
     }
 }
@@ -1444,7 +1524,10 @@ make DESTDIR="$GRAFT_DEST" install
                 }),
                 
                 hash_url: None,
-                hash_match: None
+                hash_match: None,
+                unpack: None,
+                dest: String::new(),
+                strip: 0,
             }]
         );
 
@@ -1569,7 +1652,10 @@ make DESTDIR="$GRAFT_DEST" install
                 hash: Some(Checksum::Auto { algorithm: None }),
 
                 hash_url: None,
-                hash_match: None
+                hash_match: None,
+                unpack: None,
+                dest: String::new(),
+                strip: 0,
             }]
         );
     }
@@ -1614,7 +1700,10 @@ install -Dm755 target/release/cool-tool "$GRAFT_DEST/usr/bin/cool-tool"
                 hash: None,
 
                 hash_url: None,
-                hash_match: None
+                hash_match: None,
+                unpack: None,
+                dest: String::new(),
+                strip: 0,
             }]
         );
     }
@@ -1672,7 +1761,10 @@ make PREFIX=/usr DESTDIR="$GRAFT_DEST" install
                     }),
 
                     hash_url: None,
-                    hash_match: None
+                    hash_match: None,
+                    unpack: None,
+                    dest: String::new(),
+                    strip: 0,
                 },
                 Source {
                     index_url: None,
@@ -1691,7 +1783,10 @@ make PREFIX=/usr DESTDIR="$GRAFT_DEST" install
                     }),
 
                     hash_url: None,
-                    hash_match: None
+                    hash_match: None,
+                    unpack: None,
+                    dest: String::new(),
+                    strip: 0,
                 },
             ]
         );
@@ -1716,5 +1811,50 @@ licence: Apache-2.0
             PackageVersion::Auto(Box::new(PackageVersion::Any))
         );
         assert_eq!(graft.build_cmds, vec!["make"]);
+    }
+
+    fn parse_source(fields: &str) -> Result<Source, ParseError> {
+        let input = format!("@metadata\nname: a\nversion: 1\n@source\n{fields}\n");
+        GraftFile::parse(input).map(|mut graft| graft.sources.remove(0))
+    }
+
+    #[test]
+    fn parses_unpack_fields() {
+        let source =
+            parse_source("source_url: a.tar\nunpack: extract\ndest: stage0/M2libc\nstrip: 1")
+                .unwrap();
+        assert_eq!(source.unpack, Some(Unpack::Extract));
+        assert_eq!(source.dest, "stage0/M2libc");
+        assert_eq!(source.strip, 1);
+
+        let source = parse_source("source_url: a.patch\nunpack: patch").unwrap();
+        assert_eq!(source.unpack, Some(Unpack::Patch));
+        assert_eq!((source.dest.as_str(), source.strip), ("", 0));
+    }
+
+    #[test]
+    fn rejects_bad_unpack_fields() {
+        for fields in [
+            "source_url: a\nunpack: extract\ndest: ../b",
+            "source_url: a\nunpack: extract\ndest: /b",
+            "source_url: a\nunpack: extract\nstrip: -1",
+            "source_url: a\nunpack: yes",
+            "source_url: a\ndest: b",
+            "source_url: a\nstrip: 1",
+            "source_url: git+https://example.org/a.git\nunpack: extract",
+        ] {
+            assert!(parse_source(fields).is_err(), "accepted {fields:?}");
+        }
+    }
+
+    #[test]
+    fn runner_must_be_absolute() {
+        let parse = |runner: &str| {
+            GraftFile::parse(format!("@metadata\nname: a\nversion: 1\nrunner: {runner}\n"))
+        };
+
+        let graft = parse("/bin/kaem --strict --file").unwrap();
+        assert_eq!(graft.metadata.runner.as_deref(), Some("/bin/kaem --strict --file"));
+        assert!(parse("kaem").is_err());
     }
 }

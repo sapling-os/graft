@@ -19,6 +19,7 @@ use crate::lockfile::{LockedHash, LockedKind, LockedSource, Lockfile};
 pub struct FetchOptions {
     pub timeout_secs: u64,
     pub verify_hashes: bool,
+    pub cache_dir: Option<PathBuf>,
 }
 
 impl Default for FetchOptions {
@@ -26,6 +27,7 @@ impl Default for FetchOptions {
         Self {
             timeout_secs: 60,
             verify_hashes: true,
+            cache_dir: None,
         }
     }
 }
@@ -64,7 +66,6 @@ enum ExpectedHash {
 pub fn fetch_sources(
     pkg: &GraftFile,
     version: &SemanticVersion,
-    root_dir: &Path,
     destination: &Path,
     options: &FetchOptions,
     lock: &mut Lockfile,
@@ -91,21 +92,68 @@ pub fn fetch_sources(
     }
 
     for (index, source) in pkg.sources.iter().enumerate() {
-        fetched.push(fetch_source(
+        let item = fetch_source(
             index,
             source,
             version,
-            root_dir,
+            &pkg.dir,
             destination,
             options,
             &pkg.metadata.name,
             lock,
             update,
             force,
-        )?);
+        )?;
+        unpack_source(source, version, &item.path, destination)?;
+        fetched.push(item);
     }
 
     Ok(fetched)
+}
+
+fn unpack_source(
+    source: &Source,
+    version: &SemanticVersion,
+    file: &Path,
+    destination: &Path,
+) -> Result<(), String> {
+    let Some(unpack) = source.unpack else {
+        return Ok(());
+    };
+
+    // patch changes directory, so its input path has to be absolute
+    let file = fs::canonicalize(file)
+        .map_err(|e| format!("failed to canonicalize '{}': {}", file.display(), e))?;
+    let dir = destination.join(expand_template(&source.dest, version)?);
+    fs::create_dir_all(&dir).map_err(|e| format!("failed to create '{}': {}", dir.display(), e))?;
+
+    let (program, args): (&str, Vec<OsString>) = match unpack {
+        Unpack::Extract => (
+            "tar",
+            vec![
+                "--no-same-owner".into(),
+                format!("--strip-components={}", source.strip).into(),
+                "-C".into(),
+                dir.into(),
+                "-xf".into(),
+                file.into(),
+            ],
+        ),
+        Unpack::Patch => (
+            "patch",
+            vec![
+                "-s".into(),
+                "-N".into(),
+                format!("-p{}", source.strip).into(),
+                "-d".into(),
+                dir.into(),
+                "-i".into(),
+                file.into(),
+            ],
+        ),
+    };
+
+    run_command(program, &args, &[]).map(|_| ())
 }
 
 fn exact_version(version: &PackageVersion) -> Option<SemanticVersion> {
@@ -120,7 +168,7 @@ fn fetch_source(
     index: usize,
     source: &Source,
     version: &SemanticVersion,
-    root_dir: &Path,
+    recipe_dir: &Path,
     destination: &Path,
     options: &FetchOptions,
     package: &str,
@@ -217,7 +265,7 @@ fn fetch_source(
             })
         }
         SourceScheme::Local => {
-            let source_path = local_source_path(&source.source_url.url, root_dir)?;
+            let source_path = local_source_path(&source.source_url.url, recipe_dir)?;
             let filename = source_path
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -353,6 +401,22 @@ fn fetch_http_file(
         }
     }
 
+    let cached = match (&options.cache_dir, expected) {
+        (Some(dir), Some(ExpectedHash::Verify(hash))) => Some(cache_path(dir, hash, filename)),
+        _ => None,
+    };
+    if let (Some(cached), Some(expected)) = (&cached, expected) {
+        if cached.is_file() {
+            if let Ok(hash) = verify_expected_hash(cached, expected, options) {
+                fs::copy(cached, &final_path).map_err(|e| {
+                    format!("failed to copy '{}' from the cache: {}", cached.display(), e)
+                })?;
+                ui::substep(format!("Using cached {filename}"));
+                return Ok((final_path, Some(hash)));
+            }
+        }
+    }
+
     let temp_path = temp_path(destination, "download", index);
     let _ = fs::remove_file(&temp_path);
 
@@ -404,7 +468,30 @@ fn fetch_http_file(
         )
     })?;
 
+    if let (Some(dir), Some(hash)) = (&options.cache_dir, &hash) {
+        store_in_cache(&final_path, dir, hash, filename);
+    }
+
     Ok((final_path, hash))
+}
+
+fn cache_path(dir: &Path, hash: &LockedHash, filename: &str) -> PathBuf {
+    dir.join(format!("{}-{}", hash.value, filename))
+}
+
+/// Best effort, a full cache disk shouldn't fail the build.
+fn store_in_cache(file: &Path, dir: &Path, hash: &LockedHash, filename: &str) {
+    let target = cache_path(dir, hash, filename);
+    let temp = dir.join(format!(".part-{}", std::process::id()));
+
+    let result = fs::create_dir_all(dir)
+        .and_then(|_| fs::copy(file, &temp))
+        .and_then(|_| fs::rename(&temp, &target));
+
+    if let Err(e) = result {
+        let _ = fs::remove_file(&temp);
+        ui::warn(format!("couldn't cache {filename}: {e}"));
+    }
 }
 
 fn copy_local_file(
@@ -641,7 +728,7 @@ fn git_head(path: &Path) -> Result<String, String> {
 }
 
 
-fn local_source_path(raw: &str, root_dir: &Path) -> Result<PathBuf, String> {
+fn local_source_path(raw: &str, recipe_dir: &Path) -> Result<PathBuf, String> {
     if raw.is_empty() {
         return Err("local source path cannot be empty".to_string());
     }
@@ -650,7 +737,7 @@ fn local_source_path(raw: &str, root_dir: &Path) -> Result<PathBuf, String> {
     let resolved = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        root_dir.join(path)
+        recipe_dir.join(path)
     };
 
     if !resolved.exists() {
